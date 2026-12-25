@@ -27,3 +27,20 @@ After deploy:
 5. Test HH employer workflow: `/hh/employer`, `/hh/employer/vacancies`, then `/hh/responses_short?vacancy_id=...`.
 6. Test Gmail HH emails: `/gmail/hh/emails?max_results=5&unread_only=false`.
 7. Test token persistence after restart: `/debug/hh/token_status` and `/debug/rabota/token_status` should show `remote_token_exists: true`.
+
+### CRM vacancy aggregates
+
+`GET /rabota/crm/vacancy-counters` is restricted to the CRM's three verified
+publication IDs in the employer explicitly configured in the service. It requires the isolated
+`X-Rabota-Counters-Key` header matching `RABOTA_COUNTERS_KEY` in the service
+environment (minimum 32 characters). Set `RABOTA_COUNTERS_SCOPE` privately in
+the service to a JSON object containing one `employerId`, exactly three
+`vacancyIds` and the designated `archiveId` from that list. All IDs are strings;
+caller-provided IDs are ignored. No OAuth credentials or applicant
+information are returned. A confirmed archived vacancy with incomplete
+counters appears in `unavailable`; the caller retains the prior observation.
+All other mismatches or incomplete data fail the request.
+
+Before enabling the CRM import, compare the actual endpoint response against
+the employer's all-period report. Do not treat the five-day stats API as a
+lifetime total. The endpoint does not modify any publication or negotiation.
