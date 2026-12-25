@@ -1,5 +1,8 @@
 import os
 import json
+import hmac
+import re
+from datetime import datetime, timezone
 import logging
 import time
 from pathlib import Path
@@ -7,7 +10,7 @@ from typing import Optional, Any, Dict
 from urllib.parse import urlencode, urlparse
 
 import httpx
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Header, Response
 from fastapi.responses import RedirectResponse
 from pydantic import BaseModel
 
@@ -393,6 +396,105 @@ def root():
 @app.get("/health")
 def health():
     return {"ok": True}
+
+
+# Dedicated server-to-server endpoint. Neither caller-controlled IDs nor
+# the OAuth credentials are exposed. The key is scoped to this route only.
+RABOTA_COUNTERS_MAX = 2147483647
+
+
+def _counter_scope():
+    """Only the service's private configuration can specify the fixed scope."""
+    try:
+        scope = json.loads(os.getenv("RABOTA_COUNTERS_SCOPE", ""))
+        employer = scope["employerId"]
+        ids = scope["vacancyIds"]
+        archive = scope["archiveId"]
+        if (
+            not isinstance(employer, str) or not re.fullmatch(r"[0-9]+", employer)
+            or not isinstance(ids, list) or len(ids) != 3
+            or any(not isinstance(id, str) or not re.fullmatch(r"[0-9]+", id) for id in ids)
+            or len(set(ids)) != 3 or archive not in ids
+        ):
+            raise ValueError
+        return employer, ids, archive
+    except (ValueError, KeyError, TypeError):
+        raise HTTPException(status_code=503, detail="Counter scope unavailable") from None
+
+
+def _valid_vacancy_counter(value: Any) -> bool:
+    return type(value) is int and 0 <= value <= RABOTA_COUNTERS_MAX
+
+
+@app.get("/rabota/crm/vacancy-counters")
+async def rabota_crm_vacancy_counters(
+    response: Response,
+    key: Optional[str] = Header(default=None, alias="X-Rabota-Counters-Key"),
+):
+    configured = os.getenv("RABOTA_COUNTERS_KEY", "")
+    if len(configured) < 32 or not key or not hmac.compare_digest(
+        configured.encode("utf-8"), key.encode("utf-8")
+    ):
+        raise HTTPException(status_code=403, detail="Counter access denied")
+    response.headers["Cache-Control"] = "no-store"
+    employer_id, vacancy_ids, archive_id = _counter_scope()
+
+    async def read(path: str):
+        try:
+            return await api_request("rabota", "GET", path, params={"host": "rabota.by"})
+        except (HTTPException, httpx.HTTPError):
+            raise HTTPException(status_code=502, detail="Rabota.by counter source unavailable") from None
+
+    me = await read("/me")
+    employer = extract_employer_info(me) if isinstance(me, dict) else None
+    if not isinstance(me, dict) or me.get("is_employer") is not True or (
+        employer or {}
+    ).get("id") != employer_id:
+        raise HTTPException(status_code=502, detail="Unexpected Rabota.by employer")
+
+    vacancies = []
+    unavailable = []
+    for vacancy_id in vacancy_ids:
+        vacancy = await read(f"/vacancies/{vacancy_id}")
+        owner = vacancy.get("employer") if isinstance(vacancy, dict) else None
+        url = vacancy.get("alternate_url") if isinstance(vacancy, dict) else None
+        if (
+            not isinstance(vacancy, dict)
+            or str(vacancy.get("id")) != vacancy_id
+            or not isinstance(owner, dict)
+            or str(owner.get("id")) != employer_id
+            or not isinstance(url, str)
+            or urlparse(url).scheme != "https"
+            or urlparse(url).netloc != "rabota.by"
+            or urlparse(url).path != f"/vacancy/{vacancy_id}"
+        ):
+            raise HTTPException(status_code=502, detail="Unexpected Rabota.by vacancy")
+        counters = vacancy.get("counters")
+        if counters is not None and not isinstance(counters, dict):
+            raise HTTPException(status_code=502, detail="Invalid Rabota.by counters")
+        counters = counters or {}
+        values = [counters.get("views"), counters.get("responses")]
+        if any(value is not None and not _valid_vacancy_counter(value) for value in values):
+            raise HTTPException(status_code=502, detail="Invalid Rabota.by counters")
+        if any(value is None for value in values):
+            if vacancy_id == archive_id and vacancy.get("archived") is True:
+                unavailable.append({"externalId": vacancy_id, "reason": "missing_archived_counters"})
+                continue
+            raise HTTPException(status_code=502, detail="Incomplete Rabota.by counters")
+        vacancies.append({
+            "externalId": vacancy_id,
+            "views": values[0],
+            "responses": values[1],
+        })
+
+    return {
+        "employerId": employer_id,
+        "host": "rabota.by",
+        "observedAt": datetime.now(timezone.utc).isoformat(),
+        "vacancies": vacancies,
+        "unavailable": unavailable,
+        "revision": os.getenv("RENDER_GIT_COMMIT"),
+    }
 
 
 @app.get("/auth/{provider_name}/start")
